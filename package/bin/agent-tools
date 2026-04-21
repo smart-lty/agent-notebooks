@@ -1,0 +1,753 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+if [ -z "${AGENT_TOOLS_ROOT:-}" ]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    ROOT_HINT_FILE="$SCRIPT_DIR/.agent-notebook-root"
+    LEGACY_ROOT_HINT_FILE="$SCRIPT_DIR/.agent-tools-root"
+    DEV_CORE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)/core"
+    if [ -f "$ROOT_HINT_FILE" ]; then
+        AGENT_TOOLS_ROOT="$(cat "$ROOT_HINT_FILE")"
+    elif [ -f "$LEGACY_ROOT_HINT_FILE" ]; then
+        AGENT_TOOLS_ROOT="$(cat "$LEGACY_ROOT_HINT_FILE")"
+    elif [ -d "$DEV_CORE_DIR" ]; then
+        AGENT_TOOLS_ROOT="$DEV_CORE_DIR"
+    else
+        AGENT_TOOLS_ROOT="$HOME/.local/share/agent-notebook"
+    fi
+fi
+export AGENT_TOOLS_ROOT
+VERSION_FILE="$AGENT_TOOLS_ROOT/VERSION"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  agent-notebook <command> [options]
+
+Commands:
+  install       Install agent-notebook core and optional integrations
+  init          Initialize project notebook state
+  note          Write one daily note from the current or specified session
+  verify        Verify installation and project state
+  uninstall     Remove agent-notebook from the system
+  --version     Show version
+
+Run 'agent-notebook <command> --help' for details.
+EOF
+}
+
+cmd_version() {
+    if [ -f "$VERSION_FILE" ]; then
+        printf 'agent-notebook %s\n' "$(cat "$VERSION_FILE")"
+    else
+        echo "agent-notebook (development, VERSION file not found)"
+    fi
+}
+
+default_project_dir() {
+    if git rev-parse --show-toplevel >/dev/null 2>&1; then
+        git rev-parse --show-toplevel
+    else
+        pwd
+    fi
+}
+
+slugify_kebab() {
+    printf '%s' "$1" \
+        | tr '[:upper:]' '[:lower:]' \
+        | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//; s/-+/-/g' \
+        | cut -c1-40
+}
+
+cmd_install() {
+    local bin_dir="$HOME/.local/bin"
+    local core_dir="$HOME/.local/share/agent-notebook"
+    local claude_home="$HOME/.claude"
+    local codex_home="$HOME/.codex"
+    local with_claude=0
+    local with_codex=0
+    local force=0
+    local source_root=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --with-claude) with_claude=1; shift ;;
+            --with-codex) with_codex=1; shift ;;
+            --claude-home) claude_home="$2"; with_claude=1; shift 2 ;;
+            --codex-home) codex_home="$2"; with_codex=1; shift 2 ;;
+            --bin-dir) bin_dir="$2"; shift 2 ;;
+            --core-dir) core_dir="$2"; shift 2 ;;
+            --source) source_root="$2"; shift 2 ;;
+            --force) force=1; shift ;;
+            -h|--help)
+                cat <<'EOF'
+Usage: agent-notebook install [options]
+
+Options:
+  --with-claude     Also install Claude skill wrappers
+  --with-codex      Also install Codex skill wrappers
+  --claude-home DIR Install Claude wrappers to DIR/skills and enable Claude integration
+  --codex-home DIR  Install Codex wrappers to DIR/skills and enable Codex integration
+  --bin-dir DIR     Shim directory. Default: ~/.local/bin
+  --core-dir DIR    Core install directory. Default: ~/.local/share/agent-notebook
+  --source DIR      Package source root (for development)
+  --force           Replace existing files
+  -h, --help        Show this help
+EOF
+                exit 0
+                ;;
+            *) echo "Unknown option: $1" >&2; exit 1 ;;
+        esac
+    done
+
+    # Find the package root (either from --source or relative to this script)
+    if [ -z "$source_root" ]; then
+        local script_dir
+        script_dir="$(cd "$(dirname "$0")" && pwd)"
+        # Check if running from installed location or from package
+        if [ -d "$script_dir/../core" ]; then
+            source_root="$(cd "$script_dir/.." && pwd)"
+        else
+            echo "Error: cannot determine package source root. Use --source DIR" >&2
+            exit 1
+        fi
+    fi
+
+    local core_source="$source_root/core"
+    [ -d "$core_source" ] || {
+        echo "Error: core payload not found at $core_source" >&2
+        exit 1
+    }
+
+    # Prerequisite checks
+    command -v bash >/dev/null 2>&1 || { echo "Error: bash not found" >&2; exit 1; }
+    command -v python3 >/dev/null 2>&1 || { echo "Error: python3 not found" >&2; exit 1; }
+    local timeout_bin
+    timeout_bin="$(command -v timeout || command -v gtimeout || true)"
+    [ -n "$timeout_bin" ] || { echo "Error: neither timeout nor gtimeout found" >&2; exit 1; }
+
+    copy_tree() {
+        local src="$1" dst="$2"
+        if [ -e "$dst" ]; then
+            if [ "$force" -eq 1 ]; then
+                rm -rf "$dst"
+            else
+                echo "Error: target exists: $dst (use --force)" >&2
+                exit 1
+            fi
+        fi
+        mkdir -p "$(dirname "$dst")"
+        cp -a "$src" "$dst"
+    }
+
+    copy_file() {
+        local src="$1" dst="$2"
+        if [ -e "$dst" ]; then
+            if [ "$force" -eq 1 ]; then
+                rm -f "$dst"
+            else
+                echo "Error: target exists: $dst (use --force)" >&2
+                exit 1
+            fi
+        fi
+        mkdir -p "$(dirname "$dst")"
+        install -m 755 "$src" "$dst"
+    }
+
+    # Install core
+    copy_tree "$core_source" "$core_dir"
+    chmod +x "$core_dir"/scripts/*.sh "$core_dir"/drivers/*.sh "$core_dir"/sources/*.sh "$core_dir"/lib/*.sh 2>/dev/null || true
+
+    # Install shims
+    mkdir -p "$bin_dir"
+    for shim in session-briefing agent-discuss project-memory agent-notebook agent-tools; do
+        local shim_src="$source_root/bin/$shim"
+        if [ -f "$shim_src" ]; then
+            copy_file "$shim_src" "$bin_dir/$shim"
+        fi
+    done
+    printf '%s\n' "$core_dir" > "$bin_dir/.agent-notebook-root"
+    printf '%s\n' "$core_dir" > "$bin_dir/.agent-tools-root"
+
+    # Optional: Claude integration
+    if [ "$with_claude" -eq 1 ]; then
+        local integration_dir="$source_root/integrations/claude"
+        if [ -d "$integration_dir" ]; then
+            for skill_dir in "$integration_dir"/*/; do
+                local skill_name
+                skill_name="$(basename "$skill_dir")"
+                copy_tree "$skill_dir" "$claude_home/skills/$skill_name"
+            done
+            echo "  Claude skills: $claude_home/skills/{session-briefing,project-memory,agent-discuss}"
+        fi
+    fi
+
+    # Optional: Codex integration
+    if [ "$with_codex" -eq 1 ]; then
+        local integration_dir="$source_root/integrations/codex"
+        if [ -d "$integration_dir" ]; then
+            for skill_dir in "$integration_dir"/*/; do
+                local skill_name
+                skill_name="$(basename "$skill_dir")"
+                copy_tree "$skill_dir" "$codex_home/skills/$skill_name"
+            done
+            echo "  Codex skills:  $codex_home/skills/{session-briefing,project-memory,agent-discuss}"
+        fi
+    fi
+
+    echo "Installed agent-notebook:"
+    echo "  Core:  $core_dir"
+    echo "  Shims: $bin_dir/{session-briefing,agent-discuss,project-memory,agent-notebook,agent-tools}"
+}
+
+cmd_note() {
+    local project_dir
+    project_dir="$(default_project_dir)"
+    local state_root_arg=""
+    local source=""
+    local source_file=""
+    local source_type="auto"
+    local driver="qodercli"
+    local model=""
+    local topic="session"
+    local output_path=""
+    local timeout_seconds="600"
+    local keep_meta=0
+    local keep_run_log=0
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --project) project_dir="$2"; shift 2 ;;
+            --state-root) state_root_arg="$2"; shift 2 ;;
+            --source) source="$2"; shift 2 ;;
+            --source-file) source_file="$2"; shift 2 ;;
+            --source-type) source_type="$2"; shift 2 ;;
+            --driver|--backend) driver="$2"; shift 2 ;;
+            --model) model="$2"; shift 2 ;;
+            --topic) topic="$2"; shift 2 ;;
+            --output) output_path="$2"; shift 2 ;;
+            --timeout-seconds) timeout_seconds="$2"; shift 2 ;;
+            --keep-meta) keep_meta=1; shift ;;
+            --keep-run-log) keep_run_log=1; shift ;;
+            -h|--help)
+                cat <<'EOF'
+Usage: agent-notebook note [options]
+
+Options:
+  --project DIR           Project root. Default: git root or current directory
+  --state-root NAME       State directory. Default: auto-detect (.tmp or .anotes)
+  --source SOURCE         current-claude | current-codex | file
+  --source-file PATH      Session file path when --source file
+  --source-type TYPE      auto | claude | codex | gemini
+  --driver NAME           qodercli | claude | codex. Default: qodercli
+  --model MODEL           Optional model override
+  --topic TEXT            Topic used in daily note filename. Default: session
+  --output PATH           Override output path
+  --timeout-seconds N     Driver timeout in seconds. Default: 600
+  --keep-meta             Keep briefing.meta.json on success
+  --keep-run-log          Keep driver run log on success
+  -h, --help              Show this help
+EOF
+                exit 0
+                ;;
+            *) echo "Unknown option: $1" >&2; exit 1 ;;
+        esac
+    done
+
+    project_dir="$(cd "$project_dir" && pwd)"
+    [ -d "$project_dir" ] || {
+        echo "Error: project directory not found: $project_dir" >&2
+        exit 1
+    }
+
+    if [ -z "$source" ]; then
+        if [ -n "${CODEX_THREAD_ID:-}" ]; then
+            source="current-codex"
+        else
+            source="current-claude"
+        fi
+    fi
+
+    if [ -z "$output_path" ]; then
+        # shellcheck source=/dev/null
+        source "$AGENT_TOOLS_ROOT/lib/resolve_state_root.sh"
+        local state_root source_label topic_slug day stamp
+        state_root="$(resolve_state_root "$project_dir" "$state_root_arg")"
+        day="$(date +%F)"
+        stamp="$(date +%H%M%S)"
+        topic_slug="$(slugify_kebab "$topic")"
+        [ -n "$topic_slug" ] || topic_slug="session"
+        case "$source" in
+            current-codex) source_label="codex" ;;
+            current-claude) source_label="claude" ;;
+            file)
+                case "$source_type" in
+                    codex) source_label="codex" ;;
+                    claude) source_label="claude" ;;
+                    gemini) source_label="gemini" ;;
+                    *) source_label="session" ;;
+                esac
+                ;;
+            *) source_label="session" ;;
+        esac
+        mkdir -p "$state_root/daily_note/$day"
+        output_path="$state_root/daily_note/$day/${stamp}_${source_label}_${topic_slug}.md"
+    fi
+
+    local bin_dir briefing_bin
+    bin_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    briefing_bin="$bin_dir/session-briefing"
+    [ -x "$briefing_bin" ] || {
+        briefing_bin="$(command -v session-briefing || true)"
+    }
+    [ -n "$briefing_bin" ] && [ -x "$briefing_bin" ] || {
+        echo "Error: session-briefing shim not found" >&2
+        exit 1
+    }
+
+    local args=(
+        --project "$project_dir"
+        --driver "$driver"
+        --source "$source"
+        --source-type "$source_type"
+        --output "$output_path"
+        --timeout-seconds "$timeout_seconds"
+    )
+
+    if [ "$source" = "file" ]; then
+        args+=(--source-file "$source_file")
+    fi
+    if [ -n "$model" ]; then
+        args+=(--model "$model")
+    fi
+    if [ "$keep_meta" -eq 1 ]; then
+        args+=(--keep-meta)
+    fi
+    if [ "$keep_run_log" -eq 1 ]; then
+        args+=(--keep-run-log)
+    fi
+
+    exec "$briefing_bin" "${args[@]}"
+}
+
+cmd_init() {
+    local project_dir=""
+    local project_doc_rel=""
+    local project_contract_rel=""
+    local state_root_name=""
+    local driver="qodercli"
+    local model=""
+    local timeout_seconds="600"
+    local force=0
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --project) project_dir="$2"; shift 2 ;;
+            --project-doc) project_doc_rel="$2"; shift 2 ;;
+            --project-contract) project_contract_rel="$2"; shift 2 ;;
+            --state-root) state_root_name="$2"; shift 2 ;;
+            --driver|--backend) driver="$2"; shift 2 ;;
+            --model) model="$2"; shift 2 ;;
+            --timeout-seconds) timeout_seconds="$2"; shift 2 ;;
+            --force) force=1; shift ;;
+            -h|--help)
+                cat <<'EOF'
+Usage: agent-notebook init [options]
+
+Options:
+  --project DIR           Project root to initialize (required)
+  --project-doc RELPATH   Mainline doc path relative to project root (required)
+  --project-contract RELPATH
+                          Stable project contract path relative to project root.
+                          Default: AGENTS.md if present, otherwise --project-doc
+  --state-root NAME       State directory name. Default: .anotes (or .tmp for compat)
+  --driver NAME           Default driver: qodercli | claude | codex. Default: qodercli
+  --model MODEL           Default model override
+  --timeout-seconds N     Default timeout. Default: 600
+  --force                 Replace existing files
+  -h, --help              Show this help
+EOF
+                exit 0
+                ;;
+            *) echo "Unknown option: $1" >&2; exit 1 ;;
+        esac
+    done
+
+    [ -n "$project_dir" ] || { echo "Error: --project is required" >&2; exit 1; }
+    [ -n "$project_doc_rel" ] || { echo "Error: --project-doc is required" >&2; exit 1; }
+
+    project_dir="$(cd "$project_dir" && pwd)"
+
+    if [ -z "$project_contract_rel" ]; then
+        if [ -f "$project_dir/AGENTS.md" ]; then
+            project_contract_rel="AGENTS.md"
+        else
+            project_contract_rel="$project_doc_rel"
+        fi
+    fi
+
+    [ -d "$project_dir" ] || {
+        echo "Error: project directory not found: $project_dir" >&2
+        exit 1
+    }
+    [ -f "$project_dir/$project_doc_rel" ] || {
+        echo "Error: required file not found: $project_dir/$project_doc_rel" >&2
+        exit 1
+    }
+    [ -f "$project_dir/$project_contract_rel" ] || {
+        echo "Error: required file not found: $project_dir/$project_contract_rel" >&2
+        exit 1
+    }
+
+    # Resolve state root name
+    if [ -z "$state_root_name" ]; then
+        # Auto-detect: prefer an existing repo-local state root
+        if [ -d "$project_dir/.anotes" ]; then
+            state_root_name=".anotes"
+        elif [ -d "$project_dir/.tmp" ]; then
+            state_root_name=".tmp"
+        else
+            state_root_name=".anotes"
+        fi
+    fi
+
+    local state_root="$project_dir/$state_root_name"
+
+    mkdir -p \
+        "$state_root/daily_note" \
+        "$state_root/project_memory" \
+        "$state_root/scripts" \
+        "$state_root/artifacts/session-briefings" \
+        "$state_root/artifacts/agent-discuss"
+
+    # Template rendering
+    local template_dir="$AGENT_TOOLS_ROOT/templates/project"
+    [ -d "$template_dir" ] || {
+        echo "Error: templates not found at $template_dir" >&2
+        exit 1
+    }
+
+    write_from_template() {
+        local template="$1"
+        local output="$2"
+
+        if [ -e "$output" ] && [ "$force" -ne 1 ]; then
+            echo "Skipping (exists): $output"
+            return 0
+        fi
+
+        mkdir -p "$(dirname "$output")"
+
+        python3 - "$template" "$output" "$project_dir" "$project_doc_rel" "$project_contract_rel" "$driver" "$timeout_seconds" "$state_root" "$state_root_name" "$AGENT_TOOLS_ROOT" <<'PY'
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+template_path = Path(sys.argv[1])
+output_path = Path(sys.argv[2])
+project_dir = sys.argv[3]
+project_doc_rel = sys.argv[4]
+project_contract_rel = sys.argv[5]
+driver = sys.argv[6]
+timeout_seconds = sys.argv[7]
+state_root = sys.argv[8]
+state_root_name = sys.argv[9]
+core_root = sys.argv[10]
+
+content = template_path.read_text(encoding="utf-8")
+replacements = {
+    "__PROJECT_ROOT__": project_dir,
+    "__PROJECT_DIR__": project_dir,
+    "__PROJECT_DOC_REL__": project_doc_rel,
+    "__PROJECT_DOC_LABEL__": project_doc_rel,
+    "__PROJECT_DOC__": project_doc_rel,
+    "__PROJECT_CONTRACT_REL__": project_contract_rel,
+    "__PROJECT_CONTRACT_LABEL__": project_contract_rel,
+    "__PROJECT_CONTRACT__": project_contract_rel,
+    "__STATE_ROOT_ABS__": state_root,
+    "__STATE_ROOT_REL__": state_root_name,
+    "__DAILY_NOTE_ROOT__": f"{state_root_name}/daily_note",
+    "__PROJECT_MEMORY_FILE__": f"{state_root_name}/project_memory/current.md",
+    "__PROJECT_MEMORY_DIR__": f"{state_root_name}/project_memory",
+    "__UPDATE_SCRIPT__": f"{state_root_name}/scripts/update_project_memory.sh",
+    "__CRON_SCRIPT__": f"{state_root_name}/scripts/run_project_memory_cron.sh",
+    "__CORE_ROOT__": core_root,
+    "__DRIVER__": driver,
+    "__BACKEND__": driver,
+    "__TIMEOUT_SECONDS__": timeout_seconds,
+    "__NOW__": datetime.now(timezone.utc).isoformat(),
+}
+
+for key, value in replacements.items():
+    content = content.replace(key, value)
+
+output_path.write_text(content, encoding="utf-8")
+PY
+    }
+
+    write_from_template \
+        "$template_dir/project_memory/CONTRACT.md" \
+        "$state_root/project_memory/CONTRACT.md"
+    write_from_template \
+        "$template_dir/project_memory/UPDATE_PROMPT.md" \
+        "$state_root/project_memory/UPDATE_PROMPT.md"
+    write_from_template \
+        "$template_dir/project_memory/current.md" \
+        "$state_root/project_memory/current.md"
+    write_from_template \
+        "$template_dir/project_memory/state.json" \
+        "$state_root/project_memory/state.json"
+    write_from_template \
+        "$template_dir/scripts/update_project_memory.sh" \
+        "$state_root/scripts/update_project_memory.sh"
+    write_from_template \
+        "$template_dir/scripts/run_project_memory_cron.sh" \
+        "$state_root/scripts/run_project_memory_cron.sh"
+
+    chmod +x \
+        "$state_root/scripts/update_project_memory.sh" \
+        "$state_root/scripts/run_project_memory_cron.sh"
+
+    echo "Initialized project agent state:"
+    echo "  Project:     $project_dir"
+    echo "  State root:  $state_root"
+    echo "  Contract:    $project_contract_rel"
+    echo "  Main doc:    $project_doc_rel"
+    echo "  Daily notes: $state_root/daily_note"
+    echo "  Memory:      $state_root/project_memory/current.md"
+    echo "  Update cmd:  $state_root/scripts/update_project_memory.sh --project-dir $project_dir --driver $driver"
+    echo "  Cron cmd:    0 4 * * * $state_root/scripts/run_project_memory_cron.sh >> $state_root/project_memory/cron.log 2>&1"
+}
+
+cmd_verify() {
+    local project_dir=""
+    local bin_dir="$HOME/.local/bin"
+    local core_dir="$HOME/.local/share/agent-notebook"
+    local claude_home=""
+    local codex_home=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --project) project_dir="$2"; shift 2 ;;
+            --bin-dir) bin_dir="$2"; shift 2 ;;
+            --core-dir) core_dir="$2"; shift 2 ;;
+            --claude-home) claude_home="$2"; shift 2 ;;
+            --codex-home) codex_home="$2"; shift 2 ;;
+            -h|--help)
+                cat <<'EOF'
+Usage: agent-notebook verify [options]
+
+Options:
+  --project DIR     Initialized project root to verify
+  --bin-dir DIR     Shim directory. Default: ~/.local/bin
+  --core-dir DIR    Core install directory. Default: ~/.local/share/agent-notebook
+  --claude-home DIR Claude integration root to verify when installed
+  --codex-home DIR  Codex integration root to verify when installed
+  -h, --help        Show this help
+EOF
+                exit 0
+                ;;
+            *) echo "Unknown option: $1" >&2; exit 1 ;;
+        esac
+    done
+
+    local errors=0
+
+    check_exists() {
+        [ -e "$1" ] || { echo "FAIL: not found: $1" >&2; errors=$((errors+1)); }
+    }
+
+    check_exec() {
+        [ -x "$1" ] || { echo "FAIL: not executable: $1" >&2; errors=$((errors+1)); }
+    }
+
+    check_skill_tree() {
+        local home_dir="$1"
+        local label="$2"
+        local skills_dir="$home_dir/skills"
+        local skill_dir script
+
+        [ -d "$skills_dir" ] || {
+            echo "FAIL: ${label} skills directory not found: $skills_dir" >&2
+            errors=$((errors+1))
+            return
+        }
+
+        echo "Checking ${label} integration..."
+        for skill_dir in \
+            "$skills_dir/session-briefing" \
+            "$skills_dir/project-memory" \
+            "$skills_dir/agent-discuss"; do
+            check_exists "$skill_dir/SKILL.md"
+            while IFS= read -r script; do
+                [ -n "$script" ] || continue
+                check_exec "$script"
+            done < <(find "$skill_dir" -maxdepth 1 -type f -name '*.sh' | sort)
+        done
+    }
+
+    echo "Checking core installation..."
+    check_exists "$core_dir/VERSION"
+    check_exists "$core_dir/lib/run_agent.sh"
+    check_exists "$core_dir/lib/resolve_state_root.sh"
+    check_exists "$core_dir/lib/resolve_source.sh"
+
+    # Check drivers
+    for d in "$core_dir"/drivers/*.sh; do
+        [ -f "$d" ] || continue
+        check_exec "$d"
+    done
+
+    # Check sources
+    for s in "$core_dir"/sources/*.sh; do
+        [ -f "$s" ] || continue
+        check_exec "$s"
+    done
+
+    echo "Checking shims..."
+    for shim in session-briefing agent-discuss project-memory agent-notebook agent-tools; do
+        check_exec "$bin_dir/$shim"
+    done
+
+    echo "Running smoke tests..."
+    "$bin_dir/agent-notebook" note --help >/dev/null 2>&1 || { echo "FAIL: agent-notebook note --help" >&2; errors=$((errors+1)); }
+    "$bin_dir/session-briefing" --help >/dev/null 2>&1 || { echo "FAIL: session-briefing --help" >&2; errors=$((errors+1)); }
+    "$bin_dir/agent-discuss" --list-drivers >/dev/null 2>&1 || { echo "FAIL: agent-discuss --list-drivers" >&2; errors=$((errors+1)); }
+    "$bin_dir/project-memory" --help >/dev/null 2>&1 || { echo "FAIL: project-memory --help" >&2; errors=$((errors+1)); }
+
+    if [ -n "$claude_home" ]; then
+        check_skill_tree "$claude_home" "Claude"
+    fi
+    if [ -n "$codex_home" ]; then
+        check_skill_tree "$codex_home" "Codex"
+    fi
+
+    if [ -n "$project_dir" ]; then
+        project_dir="$(cd "$project_dir" && pwd)"
+        echo "Checking project state..."
+
+        # shellcheck source=/dev/null
+        source "$core_dir/lib/resolve_state_root.sh"
+        local state_root
+        state_root="$(resolve_state_root "$project_dir")"
+
+        check_exec "$state_root/scripts/update_project_memory.sh"
+        check_exec "$state_root/scripts/run_project_memory_cron.sh"
+        check_exists "$state_root/project_memory/CONTRACT.md"
+        check_exists "$state_root/project_memory/UPDATE_PROMPT.md"
+        check_exists "$state_root/project_memory/current.md"
+        check_exists "$state_root/project_memory/state.json"
+
+        "$state_root/scripts/update_project_memory.sh" --help >/dev/null 2>&1 || {
+            echo "FAIL: update_project_memory.sh --help" >&2
+            errors=$((errors+1))
+        }
+
+        local verify_root cron_output
+        verify_root="$(mktemp -d "$project_dir/.agent-notebook-verify.XXXXXX")"
+        mkdir -p "$verify_root/daily_note" "$verify_root/project_memory" "$verify_root/scripts"
+        cp -a "$state_root/project_memory/." "$verify_root/project_memory/"
+        cp -a "$state_root/scripts/." "$verify_root/scripts/"
+
+        if cron_output="$(AGENT_TOOLS_STATE_ROOT="$(basename "$verify_root")" "$verify_root/scripts/run_project_memory_cron.sh" 2>&1)"; then
+            case "$cron_output" in
+                *"No daily notes selected. Nothing to update."*) ;;
+                *)
+                    echo "FAIL: run_project_memory_cron.sh did not hit expected no-op path" >&2
+                    errors=$((errors+1))
+                    ;;
+            esac
+        else
+            echo "FAIL: run_project_memory_cron.sh no-op smoke" >&2
+            errors=$((errors+1))
+        fi
+
+        rm -rf "$verify_root"
+    fi
+
+    if [ "$errors" -gt 0 ]; then
+        echo "Verification FAILED with $errors error(s)." >&2
+        exit 1
+    fi
+
+    echo "Verification passed."
+}
+
+cmd_uninstall() {
+    local bin_dir="$HOME/.local/bin"
+    local core_dir="$HOME/.local/share/agent-notebook"
+    local with_claude=0
+    local with_codex=0
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --with-claude) with_claude=1; shift ;;
+            --with-codex) with_codex=1; shift ;;
+            --bin-dir) bin_dir="$2"; shift 2 ;;
+            --core-dir) core_dir="$2"; shift 2 ;;
+            -h|--help)
+                cat <<'EOF'
+Usage: agent-notebook uninstall [options]
+
+Removes global core and shims. Does NOT remove project state directories (.anotes/ or .tmp/).
+
+Options:
+  --with-claude     Also remove Claude skill wrappers
+  --with-codex      Also remove Codex skill wrappers
+  --bin-dir DIR     Shim directory. Default: ~/.local/bin
+  --core-dir DIR    Core install directory. Default: ~/.local/share/agent-notebook
+  -h, --help        Show this help
+EOF
+                exit 0
+                ;;
+            *) echo "Unknown option: $1" >&2; exit 1 ;;
+        esac
+    done
+
+    echo "Removing agent-notebook..."
+
+    # Remove shims
+    for shim in session-briefing agent-discuss project-memory agent-notebook agent-tools; do
+        rm -f "$bin_dir/$shim"
+    done
+    rm -f "$bin_dir/.agent-notebook-root" "$bin_dir/.agent-tools-root"
+    echo "  Removed shims from $bin_dir"
+
+    # Remove core
+    if [ -d "$core_dir" ]; then
+        rm -rf "$core_dir"
+        echo "  Removed core from $core_dir"
+    fi
+
+    # Optional: Claude integration
+    if [ "$with_claude" -eq 1 ]; then
+        for skill in session-briefing agent-discuss project-memory; do
+            rm -rf "$HOME/.claude/skills/$skill"
+        done
+        echo "  Removed Claude skill wrappers"
+    fi
+
+    # Optional: Codex integration
+    if [ "$with_codex" -eq 1 ]; then
+        for skill in session-briefing agent-discuss project-memory; do
+            rm -rf "$HOME/.codex/skills/$skill"
+        done
+        echo "  Removed Codex skill wrappers"
+    fi
+
+    echo "Done. Project state directories (.anotes/ and .tmp/) were NOT removed."
+}
+
+# Main dispatch
+case "${1:-}" in
+    install)    shift; cmd_install "$@" ;;
+    init)       shift; cmd_init "$@" ;;
+    note)       shift; cmd_note "$@" ;;
+    verify)     shift; cmd_verify "$@" ;;
+    uninstall)  shift; cmd_uninstall "$@" ;;
+    --version)  cmd_version ;;
+    -h|--help)  usage ;;
+    "")         usage ;;
+    *)          echo "Unknown command: $1" >&2; usage >&2; exit 1 ;;
+esac

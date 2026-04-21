@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+if [ -z "${AGENT_TOOLS_ROOT:-}" ]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    ROOT_HINT_FILE="$SCRIPT_DIR/.agent-notebook-root"
+    LEGACY_ROOT_HINT_FILE="$SCRIPT_DIR/.agent-tools-root"
+    DEV_CORE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)/core"
+    if [ -f "$ROOT_HINT_FILE" ]; then
+        AGENT_TOOLS_ROOT="$(cat "$ROOT_HINT_FILE")"
+    elif [ -f "$LEGACY_ROOT_HINT_FILE" ]; then
+        AGENT_TOOLS_ROOT="$(cat "$LEGACY_ROOT_HINT_FILE")"
+    elif [ -d "$DEV_CORE_DIR" ]; then
+        AGENT_TOOLS_ROOT="$DEV_CORE_DIR"
+    else
+        AGENT_TOOLS_ROOT="$HOME/.local/share/agent-notebook"
+    fi
+fi
+export AGENT_TOOLS_ROOT
+
+PROJECT_DIR=""
+STATE_ROOT_ARG=""
+PASSTHROUGH_ARGS=()
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+    cat <<'EOF'
+Usage:
+  project-memory [options]
+
+Runs the repo-local update script at:
+  <state-root>/scripts/update_project_memory.sh
+
+Common options:
+  --project DIR
+  --project-dir DIR
+  --state-root NAME
+  --driver NAME
+  --model MODEL
+  --timeout-seconds N
+  --rebuild
+  --note PATH
+  --keep-run-log
+  -h, --help
+EOF
+    exit 0
+fi
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --project|--project-dir)
+            PROJECT_DIR="$2"
+            PASSTHROUGH_ARGS+=(--project-dir "$2")
+            shift 2
+            ;;
+        --state-root)
+            STATE_ROOT_ARG="$2"
+            shift 2
+            ;;
+        *)
+            PASSTHROUGH_ARGS+=("$1")
+            shift
+            ;;
+    esac
+done
+
+# shellcheck source=/dev/null
+source "$AGENT_TOOLS_ROOT/lib/resolve_state_root.sh"
+
+if [ -n "$PROJECT_DIR" ]; then
+    PROJECT_DIR="$(cd "$PROJECT_DIR" && pwd)"
+elif git rev-parse --show-toplevel >/dev/null 2>&1; then
+    PROJECT_DIR="$(git rev-parse --show-toplevel)"
+else
+    PROJECT_DIR="$(pwd)"
+fi
+
+if [ -n "$STATE_ROOT_ARG" ]; then
+    export AGENT_TOOLS_STATE_ROOT="$STATE_ROOT_ARG"
+fi
+
+STATE_ROOT="$(resolve_state_root "$PROJECT_DIR" "$STATE_ROOT_ARG")"
+SCRIPT_PATH="$STATE_ROOT/scripts/update_project_memory.sh"
+
+[ -x "$SCRIPT_PATH" ] || {
+    echo "Error: project memory script not found or not executable: $SCRIPT_PATH" >&2
+    echo "Run: agent-notebook init --project $PROJECT_DIR" >&2
+    exit 1
+}
+
+cd "$PROJECT_DIR"
+exec "$SCRIPT_PATH" "${PASSTHROUGH_ARGS[@]}"

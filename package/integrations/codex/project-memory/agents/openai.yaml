@@ -1,0 +1,4 @@
+interface:
+  display_name: "Project Memory"
+  short_description: "Update project memory from daily notes"
+  default_prompt: "Use $project-memory to update the project memory from daily note briefings."

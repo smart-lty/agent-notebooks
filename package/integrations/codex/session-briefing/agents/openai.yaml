@@ -1,0 +1,4 @@
+interface:
+  display_name: "Session Briefing"
+  short_description: "Generate controllable compact briefings"
+  default_prompt: "Use $session-briefing to create a neutral handoff briefing from this conversation or a saved session JSONL file."

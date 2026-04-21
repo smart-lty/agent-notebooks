@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+if [ -z "${AGENT_TOOLS_ROOT:-}" ]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    ROOT_HINT_FILE="$SCRIPT_DIR/.agent-notebook-root"
+    LEGACY_ROOT_HINT_FILE="$SCRIPT_DIR/.agent-tools-root"
+    DEV_CORE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)/core"
+    if [ -f "$ROOT_HINT_FILE" ]; then
+        AGENT_TOOLS_ROOT="$(cat "$ROOT_HINT_FILE")"
+    elif [ -f "$LEGACY_ROOT_HINT_FILE" ]; then
+        AGENT_TOOLS_ROOT="$(cat "$LEGACY_ROOT_HINT_FILE")"
+    elif [ -d "$DEV_CORE_DIR" ]; then
+        AGENT_TOOLS_ROOT="$DEV_CORE_DIR"
+    else
+        AGENT_TOOLS_ROOT="$HOME/.local/share/agent-notebook"
+    fi
+fi
+export AGENT_TOOLS_ROOT
+CLI="$AGENT_TOOLS_ROOT/scripts/agent_discuss_cli.sh"
+
+[ -x "$CLI" ] || {
+    echo "Error: agent-notebook core not found at $AGENT_TOOLS_ROOT" >&2
+    echo "Run: agent-notebook install" >&2
+    exit 1
+}
+
+exec "$CLI" "$@"

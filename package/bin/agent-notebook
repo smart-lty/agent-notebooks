@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LEGACY_BIN="$SCRIPT_DIR/agent-tools"
+
+[ -x "$LEGACY_BIN" ] || {
+    echo "Error: agent-notebook launcher could not find $LEGACY_BIN" >&2
+    exit 1
+}
+
+exec "$LEGACY_BIN" "$@"

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Agent Discuss"
+  short_description: "Collect multi-agent opinions on a question"
+  default_prompt: "Use $agent-discuss to collect independent technical opinions from multiple agents."
